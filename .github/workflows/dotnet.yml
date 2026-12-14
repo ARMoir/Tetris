@@ -1,0 +1,87 @@
+name: .NET
+
+on:
+  push:
+    branches: [ master ]
+  pull_request:
+    branches: [ master ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tetris-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        persist-credentials: false
+    - name: Setup .NET
+      uses: actions/setup-dotnet@v5
+      with:
+        dotnet-version: 10.0.x
+    - name: Restore dependencies
+      run: dotnet restore
+    - name: Build
+      run: dotnet build --configuration Release --no-restore
+    - name: Test
+      run: dotnet test --configuration Release --no-build --verbosity normal
+
+  release:
+    needs: build
+    if: github.ref == 'refs/heads/master' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        persist-credentials: false
+    - uses: actions/setup-dotnet@v5
+      with:
+        dotnet-version: 10.0.x
+    - name: Publish self-contained releases
+      shell: bash
+      run: |
+        set -euo pipefail
+        mkdir -p release
+        for rid in win-x64 win-x86 win-arm64 linux-x64 linux-arm64 linux-arm linux-musl-x64 linux-musl-arm64 osx-x64 osx-arm64; do
+          output="publish/$rid"
+          dotnet publish Tetris/Tetris.csproj -c Release -r "$rid" --self-contained true -o "$output"
+          cp LICENSE THIRD_PARTY_NOTICES.md "$output/"
+          if [[ "$rid" == win-* ]]; then
+            test -f "$output/Tetris.exe"
+            (cd "$output" && zip -qr "../../release/Tetris-$rid.zip" .)
+          else
+            test -f "$output/Tetris"
+            chmod +x "$output/Tetris"
+            tar -czf "release/Tetris-$rid.tar.gz" -C "$output" .
+          fi
+        done
+        (cd release && sha256sum Tetris-* > SHA256SUMS.txt)
+    - name: Replace rolling GitHub release
+      env:
+        GH_TOKEN: ${{ github.token }}
+      shell: bash
+      run: |
+        set -euo pipefail
+        current_head="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/master" --jq '.object.sha')"
+        if [[ "$current_head" != "$GITHUB_SHA" ]]; then
+          echo "A newer master commit exists; skipping this release."
+          exit 0
+        fi
+        if gh release view rolling >/dev/null 2>&1; then
+          gh release delete rolling --cleanup-tag --yes
+        elif gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/rolling" >/dev/null 2>&1; then
+          gh api --method DELETE "repos/$GITHUB_REPOSITORY/git/refs/tags/rolling"
+        fi
+        gh release create rolling release/* \
+          --target "$GITHUB_SHA" \
+          --title "Tetris - Rolling Release" \
+          --notes "Self-contained .NET 10 builds of commit $GITHUB_SHA. Extract the archive for your OS and architecture and run Tetris (Tetris.exe on Windows) in a terminal. No separate .NET runtime installation is needed. Linux still requires standard OS native libraries." \
+          --latest
